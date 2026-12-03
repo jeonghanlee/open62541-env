@@ -1,0 +1,348 @@
+{
+ "mutations": [
+  {
+   "id": "M01",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "rm -f -- \"${line}\"",
+   "new": ": \"${line}\"",
+   "intended": [
+    "only the other package's files and their directories remain",
+    "the library at the configured prefix is removed",
+    "the library is still removed"
+   ],
+   "also": [
+    "a second uninstall removes nothing"
+   ]
+  },
+  {
+   "id": "M02",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "if below_symlinked_dir \"${line}\" \"${prefix}\"; then",
+   "new": "if false; then",
+   "intended": [
+    "a file below a symlinked directory is kept"
+   ],
+   "also": [
+    "the skipped entries are counted"
+   ]
+  },
+  {
+   "id": "M03",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "if [[ \"${line}\" != \"${prefix}\"/* || \"${line}\" == *\"/../\"* ]]; then",
+   "new": "if false; then",
+   "intended": [
+    "a file outside the prefix is kept"
+   ],
+   "also": [
+    "the skipped entries are counted"
+   ]
+  },
+  {
+   "id": "M04",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "rmdir \"${dir}/__pycache__\" 2>/dev/null || true",
+   "new": "true",
+   "intended": [
+    "only the other package's files and their directories remain"
+   ],
+   "also": []
+  },
+  {
+   "id": "M05",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "rm -f -- \"${record}\"",
+   "new": ": \"${record}\"",
+   "intended": [
+    "the build-record file is removed",
+    "the digest file is removed",
+    "cfg is removed when the record was its only content"
+   ],
+   "also": [
+    "make uninstall removes the record directory of the library"
+   ]
+  },
+  {
+   "id": "M06",
+   "file": "configure/RULES_INSTALL",
+   "old": "bash scripts/uninstall-manifest.bash \"$(CMAKE_BUILD_PATH)\" \"$(SRC_NAME)\"",
+   "new": "bash scripts/uninstall-manifest.bash \"$(CMAKE_BUILD_PATH)\"",
+   "intended": [
+    "make uninstall removes the record directory of the library"
+   ],
+   "also": []
+  },
+  {
+   "id": "M07",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "\"notice: ${cache} does not exist; nothing was removed\"\n        return 0",
+   "new": "\"notice: ${cache} does not exist; nothing was removed\"\n        return 1",
+   "intended": [
+    "uninstall without a build directory exits 0"
+   ],
+   "also": []
+  },
+  {
+   "id": "M08",
+   "file": "configure/RULES_FUNC",
+   "old": "$(REVERT_PATCH) --no-backup-if-mismatch \"$(SRC_PATH)\" \"$$i\" || exit 1;\\",
+   "new": "patch -R -d $(SRC_PATH) --ignore-whitespace -p0 < $$i || exit 1;\\",
+   "intended": [
+    "revert on a clean source exits 0",
+    "revert on a clean source skips",
+    "a second revert exits 0",
+    "a second revert skips"
+   ],
+   "also": [
+    "a second apply leaves no reject or backup file"
+   ]
+  },
+  {
+   "id": "M09",
+   "file": "configure/RULES_FUNC",
+   "old": "|| printf \"%s\\n\" \"No patch file for version $(SRC_VERSION): nothing to apply\"",
+   "new": "|| true",
+   "intended": [
+    "apply without a patch file prints a notice"
+   ],
+   "also": []
+  },
+  {
+   "id": "M10",
+   "file": "configure/RULES_FUNC",
+   "old": "$(APPLY_PATCH) apply \"$(SRC_PATH)\" \"$$i\" || exit 1;\\",
+   "new": "$(APPLY_PATCH) apply \"$(SRC_PATH)\" \"$$i\" || true;\\",
+   "intended": [
+    "an unclassifiable state makes apply exit 2",
+    "apply without a source directory exits 2"
+   ],
+   "also": []
+  },
+  {
+   "id": "M11",
+   "file": "scripts/apply_patch.bash",
+   "old": "printf 'Already applied: %s\\n' \"${detail}\"",
+   "new": "printf 'Applied before: %s\\n' \"${detail}\"",
+   "intended": [
+    "a second apply says so",
+    "apply_patch.bash.source records the digest of the copy"
+   ],
+   "also": []
+  },
+  {
+   "id": "M12",
+   "file": "configure/RULES_INSTALL",
+   "old": "-DCMAKE_SHARED_LINKER_FLAGS=\"-Wl,-rpath,\\$$ORIGIN/.\" -DCMAKE_INSTALL_LIBDIR=lib $(CMAKE_EXTRA_OPTIONS) ..",
+   "new": "-DCMAKE_SHARED_LINKER_FLAGS=\"-Wl,-rpath,\\$$ORIGIN/.\" -DCMAKE_INSTALL_LIBDIR=lib ..",
+   "intended": [
+    "conf with an extra option",
+    "CONFIG_SITE.local sets the extra options",
+    "conf uses the simulator defaults"
+   ],
+   "also": []
+  },
+  {
+   "id": "M13",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "if [[ \"${skipped}\" -gt 0 ]]; then",
+   "new": "if false; then",
+   "intended": [
+    "entries outside the prefix or below a symlink make uninstall exit 2",
+    "a symlinked cfg makes uninstall exit 1"
+   ],
+   "also": [
+    "the skipped entries are counted"
+   ]
+  },
+  {
+   "id": "M14",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "[[ -n \"${prefix}\" ]] || die \"CMAKE_INSTALL_PREFIX is empty in ${cache}\"",
+   "new": "true",
+   "intended": [
+    "an empty install prefix is named"
+   ],
+   "also": []
+  },
+  {
+   "id": "M15",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "[[ -n \"${prefix}\" ]] || die \"install prefix must not be the filesystem root\"",
+   "new": "true",
+   "intended": [
+    "the filesystem root as prefix is refused"
+   ],
+   "also": []
+  },
+  {
+   "id": "M16",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "[[ -n \"${build}\" ]] || die \"usage: $0 <cmake-build-dir> [<record-name>]\"",
+   "new": "true",
+   "intended": [
+    "a call without arguments exits 1"
+   ],
+   "also": []
+  },
+  {
+   "id": "M17",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "\"notice: ${manifest} does not exist; nothing was removed\"\n        return 0",
+   "new": "\"notice: ${manifest} does not exist; nothing was removed\"\n        return 1",
+   "intended": [
+    "a cache without a manifest exits 0"
+   ],
+   "also": []
+  },
+  {
+   "id": "M18",
+   "file": "scripts/uninstall-manifest.bash",
+   "old": "if below_symlinked_dir \"${record}\" \"${prefix}\"; then",
+   "new": "if false; then",
+   "intended": [
+    "a symlinked cfg makes uninstall exit 1",
+    "a record below a symlinked cfg is kept"
+   ],
+   "also": []
+  },
+  {
+   "id": "M19",
+   "file": "configure/RULES_FUNC",
+   "old": "$(APPLY_PATCH) apply \"$(SRC_PATH)\" \"$$i\" || exit 1;\\",
+   "new": "true;\\",
+   "intended": [
+    "apply adds the patched line",
+    "an unclassifiable state is named",
+    "apply without a source directory says so"
+   ],
+   "also": [
+    "a second apply says so",
+    "an unclassifiable state makes apply exit 2",
+    "apply without a source directory exits 2"
+   ]
+  },
+  {
+   "id": "M20",
+   "file": "configure/RULES_FUNC",
+   "old": "$(REVERT_PATCH) --no-backup-if-mismatch \"$(SRC_PATH)\" \"$$i\" || exit 1;\\",
+   "new": "true;\\",
+   "intended": [
+    "revert removes the patched line",
+    "the source equals the upstream file again"
+   ],
+   "also": [
+    "revert on a clean source skips",
+    "a second revert skips"
+   ]
+  },
+  {
+   "id": "M21",
+   "file": "scripts/vendor-record.bash",
+   "old": "id=\"$(build_id \"${prefix}/${rel}\")\"",
+   "new": "id=none",
+   "intended": [
+    "the record lists the library only, with its sha256 and build-id"
+   ],
+   "also": []
+  },
+  {
+   "id": "M22",
+   "file": "scripts/vendor-record.bash",
+   "old": "if [[ ! -f \"${line}\" || -L \"${line}\" ]]; then",
+   "new": "if [[ ! -f \"${line}\" ]]; then",
+   "intended": [
+    "the record lists the library only, with its sha256 and build-id"
+   ],
+   "also": [
+    "the record keys come in the decided order"
+   ]
+  },
+  {
+   "id": "M23",
+   "file": "scripts/vendor-record.bash",
+   "old": "printf \"%s\\n\" \"${sum}\" | write_atomic \"${dir}/build-record.sha256\"",
+   "new": "printf \"%s\\n\" \"x${sum}\" | write_atomic \"${dir}/build-record.sha256\"",
+   "intended": [
+    "the digest file holds the sha256 of build-record"
+   ],
+   "also": []
+  },
+  {
+   "id": "M24",
+   "file": "scripts/vendor-record.bash",
+   "old": "1) marker=\"+dirty\" ;;",
+   "new": "1) marker=\"\" ;;",
+   "intended": [
+    "a changed tracked file adds +dirty to the commit"
+   ],
+   "also": []
+  },
+  {
+   "id": "M25",
+   "file": "scripts/vendor-record.bash",
+   "old": "diff --quiet HEAD > /dev/null 2>&1 || diff_status=$?",
+   "new": "diff --quiet HEAD > /dev/null 2>&1 || diff_status=$?\n    [[ -z \"$(git -C \"${top}\" ls-files --others)\" ]] || diff_status=1",
+   "intended": [
+    "an untracked file does not make the tree dirty"
+   ],
+   "also": []
+  },
+  {
+   "id": "M26",
+   "file": "scripts/vendor-record.bash",
+   "old": "sort -V | tail -n 1",
+   "new": "sort | tail -n 1",
+   "intended": [
+    "the tag is the highest by version order"
+   ],
+   "also": []
+  },
+  {
+   "id": "M27",
+   "file": "scripts/vendor-record.bash",
+   "old": "0) printf \"%s\\n\" \"patch=${patch_file##*/}\" ;;",
+   "new": "0) ;;",
+   "intended": [
+    "an applied patch is named in a patch line"
+   ],
+   "also": []
+  },
+  {
+   "id": "M28",
+   "file": "scripts/vendor-record.bash",
+   "old": "if [[ -L \"${cfg}\" || -L \"${dir}\" ]]; then",
+   "new": "if false; then",
+   "intended": [
+    "a symlinked cfg makes the record script exit 1",
+    "nothing is written below a symlinked cfg"
+   ],
+   "also": []
+  },
+  {
+   "id": "M29",
+   "file": "configure/RULES_INSTALL",
+   "old": "\t$(QUIET) bash scripts/vendor-record.bash write \"$(CMAKE_BUILD_PATH)\" \"$(TOP)\" \"$(SRC_PATH)\" \"$(SRC_NAME)\" \"$(SRC_VERSION)\" \"$(SRC_TAG)\" \"patch/$(SRC_VERSION).p0.patch\"\n",
+   "new": "",
+   "intended": [
+    "the record keys come in the decided order",
+    "the upstream line is the pinned reference without tags/",
+    "tag and source read unknown outside the own git root",
+    "the record lists the library only, with its sha256 and build-id",
+    "a second install writes the record completely again",
+    "no temporary file stays in the record directory",
+    "the record files get the mode that the umask gives"
+   ],
+   "also": []
+  },
+  {
+   "id": "M30",
+   "file": "scripts/vendor-record.bash",
+   "old": "mv -f -- \"${temporary}\" \"${destination}\"",
+   "new": "chmod 600 \"${temporary}\"\n    mv -f -- \"${temporary}\" \"${destination}\"",
+   "intended": [
+    "the record files get the mode that the umask gives"
+   ],
+   "also": []
+  }
+ ]
+}

@@ -12,8 +12,8 @@ Exit status of the tool: 0 reversed or already unapplied, 1 patch failed while
   reports a failing rule as exit status 2.
 Limit stated in the skill: for a single-file, single-hunk patch of a static C
   function that changes only the last body line, a second revert on an unapplied
-  state is not safe. The patch of this repository changes six files (CMakeLists.txt
-  and five files below deps/nodesetLoader) and is not such a patch.
+  state is not safe. The 1.5.10 patch changes multiple files in open62541 and
+  the NodeSet loader.
 Licence: the file carries the owner's header (Copyright (c) 2026 - Jeong Han Lee;
   GNU General Public License, either version 2 of the License, or any newer
   version), the same wording as the header of the top-level Makefile of this
