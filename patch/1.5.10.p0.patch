@@ -11,10 +11,185 @@ index d635a0248..a35e14fb3 100644
  # Export public symbols during build
  target_compile_definitions(open62541-object PRIVATE -DUA_DYNAMIC_LINKING_EXPORT)
 diff --git deps/nodesetLoader/backends/open62541/src/DataTypeImporter.c deps/nodesetLoader/backends/open62541/src/DataTypeImporter.c
-index 194282b..805b604 100644
+index 194282b..94458ca 100644
 --- deps/nodesetLoader/backends/open62541/src/DataTypeImporter.c
 +++ deps/nodesetLoader/backends/open62541/src/DataTypeImporter.c
-@@ -148,7 +148,6 @@ StructureDataType_init(AddNodeContext *ctx, UA_DataType *type,
+@@ -8,6 +8,8 @@
+ #include "internal.h"
+ 
+ #include <assert.h>
++#include <ctype.h>
++#include <errno.h>
+ 
+ static UA_NodeId
+ getBinaryEncodingId(const NL_DataTypeNode *node) {
+@@ -45,11 +47,136 @@ getXmlEncodingId(const NL_DataTypeNode *node) {
+     return UA_NODEID_NULL;
+ }
+ 
++static UA_StatusCode
++parseFieldDimensions(const char *text, UA_StructureField *field) {
++    if(!text || !*text)
++        return UA_STATUSCODE_GOOD;
++    for(;;) {
++        while(isspace((unsigned char)*text))
++            text++;
++        if(*text < '0' || *text > '9')
++            return UA_STATUSCODE_BADDECODINGERROR;
++        errno = 0;
++        char *end;
++        unsigned long number = strtoul(text, &end, 10);
++        if(errno || number > UA_UINT32_MAX)
++            return UA_STATUSCODE_BADOUTOFRANGE;
++        UA_UInt32 dim = (UA_UInt32)number;
++        UA_StatusCode res = UA_Array_appendCopy((void**)&field->arrayDimensions,
++                                                &field->arrayDimensionsSize, &dim,
++                                                &UA_TYPES[UA_TYPES_UINT32]);
++        if(res != UA_STATUSCODE_GOOD)
++            return res;
++        while(isspace((unsigned char)*end))
++            end++;
++        if(!*end)
++            return UA_STATUSCODE_GOOD;
++        if(*end != ',')
++            return UA_STATUSCODE_BADDECODINGERROR;
++        text = end + 1;
++    }
++}
++
++/* A runtime layout cannot recover array bounds or all model type identities.
++ * Build the attribute from the NodeSet, including the base structure fields. */
++UA_StatusCode
++storeNodeSetDefinition(AddNodeContext *ctx, const NL_DataTypeNode *node,
++                       const UA_NodeId *parent) {
++    const NL_DataTypeDefinition *def = node->definition;
++    if(!def || def->isEnum || def->isOptionSet)
++        return UA_STATUSCODE_GOOD;
++    UA_ReadValueId read;
++    UA_ReadValueId_init(&read);
++    read.nodeId = *parent;
++    read.attributeId = UA_ATTRIBUTEID_DATATYPEDEFINITION;
++    UA_DataValue base = UA_Server_read(ctx->server, &read, UA_TIMESTAMPSTORETURN_NEITHER);
++    UA_StructureDefinition schema;
++    UA_StructureDefinition_init(&schema);
++    if(UA_Variant_hasScalarType(&base.value, &UA_TYPES[UA_TYPES_STRUCTUREDEFINITION])) {
++        UA_StructureDefinition *inherited = (UA_StructureDefinition*)base.value.data;
++        schema.fields = inherited->fields;
++        schema.fieldsSize = inherited->fieldsSize;
++        schema.structureType = inherited->structureType;
++        inherited->fields = NULL;
++        inherited->fieldsSize = 0;
++    } else if(base.hasStatus && base.status != UA_STATUSCODE_BADATTRIBUTEIDINVALID) {
++        UA_StatusCode res = base.status;
++        UA_DataValue_clear(&base);
++        return res;
++    }
++    UA_DataValue_clear(&base);
++    size_t offset = schema.fieldsSize;
++    UA_StatusCode res = UA_NodeId_copy(parent, &schema.baseDataType);
++    if(res != UA_STATUSCODE_GOOD)
++        goto cleanup;
++    schema.defaultEncodingId = getBinaryEncodingId(node);
++    bool isUnion = def->isUnion || schema.structureType == UA_STRUCTURETYPE_UNION ||
++                   schema.structureType == UA_STRUCTURETYPE_UNIONWITHSUBTYPEDVALUES;
++    bool hasOptional = schema.structureType == UA_STRUCTURETYPE_STRUCTUREWITHOPTIONALFIELDS;
++    bool hasSubtypes = schema.structureType == UA_STRUCTURETYPE_STRUCTUREWITHSUBTYPEDVALUES ||
++                       schema.structureType == UA_STRUCTURETYPE_UNIONWITHSUBTYPEDVALUES;
++    if(def->fieldCnt > SIZE_MAX - offset) {
++        res = UA_STATUSCODE_BADOUTOFMEMORY;
++        goto cleanup;
++    }
++    res = UA_Array_resize((void**)&schema.fields, &schema.fieldsSize, offset + def->fieldCnt,
++                          &UA_TYPES[UA_TYPES_STRUCTUREFIELD]);
++    for(size_t i = 0; res == UA_STATUSCODE_GOOD && i < def->fieldCnt; i++) {
++        const NL_DataTypeDefinitionField *src = &def->fields[i];
++        UA_StructureField *dst = &schema.fields[offset + i];
++        UA_String name = UA_STRING(src->name);
++        res = UA_String_copy(&name, &dst->name);
++        if(res != UA_STATUSCODE_GOOD)
++            break;
++        res = UA_LocalizedText_copy(&src->description, &dst->description);
++        if(res != UA_STATUSCODE_GOOD)
++            break;
++        res = UA_NodeId_copy(&src->dataType, &dst->dataType);
++        if(res != UA_STATUSCODE_GOOD)
++            break;
++        dst->valueRank = src->valueRank;
++        hasOptional |= src->isOptional;
++        hasSubtypes |= src->allowSubTypes;
++        /* StructureType determines which meaning the wire flag carries. */
++        dst->isOptional = src->isOptional || src->allowSubTypes;
++        res = parseFieldDimensions(src->arrayDimensions, dst);
++    }
++    if(res != UA_STATUSCODE_GOOD)
++        goto cleanup;
++    if(hasOptional && (isUnion || hasSubtypes)) {
++        res = UA_STATUSCODE_BADDECODINGERROR;
++        goto cleanup;
++    }
++    if(isUnion)
++        schema.structureType = hasSubtypes ? UA_STRUCTURETYPE_UNIONWITHSUBTYPEDVALUES : UA_STRUCTURETYPE_UNION;
++    else if(hasSubtypes)
++        schema.structureType = UA_STRUCTURETYPE_STRUCTUREWITHSUBTYPEDVALUES;
++    else if(hasOptional)
++        schema.structureType = UA_STRUCTURETYPE_STRUCTUREWITHOPTIONALFIELDS;
++    res = UA_Server_setStructureDefinition(ctx->server, node->id, &schema);
++ cleanup:
++    UA_StructureDefinition_clear(&schema);
++    return res;
++}
++
+ static const UA_DataType *
+ getDataType(AddNodeContext *ctx, const UA_NodeId *id) {
+     return UA_Server_findDataType(ctx->server, id);
+ }
+ 
++/* A published schema can exceed the native codec's member limit. */
++static bool
++hasStructureDefinition(AddNodeContext *ctx, const UA_NodeId *id) {
++    UA_ReadValueId item;
++    UA_ReadValueId_init(&item);
++    item.nodeId = *id;
++    item.attributeId = UA_ATTRIBUTEID_DATATYPEDEFINITION;
++    UA_DataValue value = UA_Server_read(ctx->server, &item, UA_TIMESTAMPSTORETURN_NEITHER);
++    bool found = UA_Variant_hasScalarType(&value.value, &UA_TYPES[UA_TYPES_STRUCTUREDEFINITION]);
++    UA_DataValue_clear(&value);
++    return found;
++}
++
+ static UA_StatusCode
+ addDataTypeMembers(AddNodeContext *ctx, UA_DataType *type,
+                    const NL_DataTypeNode *node,
+@@ -62,6 +189,9 @@ addDataTypeMembers(AddNodeContext *ctx, UA_DataType *type,
+     if(parentType)
+         memberSize += parentType->membersSize;
+ 
++    if(memberSize > UA_BYTE_MAX || (!parentType && hasStructureDefinition(ctx, parent)))
++        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
++
+     // Allocate the members
+     type->members = (UA_DataTypeMember *)
+         calloc(memberSize, sizeof(UA_DataTypeMember));
+@@ -113,6 +243,8 @@ addDataTypeMembers(AddNodeContext *ctx, UA_DataType *type,
+         // Member type
+         member->memberType = getDataType(ctx, &field->dataType);
+         if(!member->memberType) {
++            if(hasStructureDefinition(ctx, &field->dataType))
++                return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+             ctx->logger->log(ctx->logger->context, NODESETLOADER_LOGLEVEL_WARNING,
+                              "Cannot find member type %N of datatype %N",
+                              field->dataType, type->typeId);
+@@ -143,12 +275,16 @@ static UA_StatusCode
+ StructureDataType_init(AddNodeContext *ctx, UA_DataType *type,
+                        const NL_DataTypeNode *node,
+                        const UA_NodeId *parent) {
++    /* The native codec cannot represent fields that allow subtypes. */
++    for(size_t i = 0; i < node->definition->fieldCnt; i++) {
++        if(node->definition->fields[i].allowSubTypes)
++            return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
++    }
+     if(node->definition->isUnion) {
+         type->typeKind = UA_DATATYPEKIND_UNION;
      } else {
          type->typeKind = UA_DATATYPEKIND_STRUCTURE;
      }
@@ -22,7 +197,7 @@ index 194282b..805b604 100644
      type->pointerFree = true; // Gets overridden if necessary
      type->overlayable = false;
      return addDataTypeMembers(ctx, type, node, parent);
-@@ -231,10 +230,9 @@ addCustomDataType(AddNodeContext *ctx, const NL_DataTypeNode *node) {
+@@ -231,10 +367,9 @@ addCustomDataType(AddNodeContext *ctx, const NL_DataTypeNode *node) {
      type.typeName = (char *)calloc(len + 1, sizeof(char));
      memcpy((void*)(uintptr_t)type.typeName, node->browseName.name.data, len);
  
@@ -36,14 +211,79 @@ index 194282b..805b604 100644
  
      UA_StatusCode res;
      UA_ExtensionObject eo;
+@@ -266,7 +401,11 @@ addCustomDataType(AddNodeContext *ctx, const NL_DataTypeNode *node) {
+     UA_ExtensionObject_clear(&eo);
+ 
+  cleanup:
+-    if(res != UA_STATUSCODE_GOOD) {
++    if(res == UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED) {
++        ctx->logger->log(ctx->logger->context, NODESETLOADER_LOGLEVEL_WARNING,
++                         "Datatype %N has a schema but exceeds the native codec limits",
++                         node->id);
++    } else if(res != UA_STATUSCODE_GOOD) {
+         ctx->logger->log(ctx->logger->context, NODESETLOADER_LOGLEVEL_WARNING,
+                          "Cannot create datatype description for %Ni (%s)",
+                          node->id, UA_StatusCode_name(res));
 diff --git deps/nodesetLoader/backends/open62541/src/import.c deps/nodesetLoader/backends/open62541/src/import.c
-index 46b95b3..346b24d 100644
+index 46b95b3..3d1a301 100644
 --- deps/nodesetLoader/backends/open62541/src/import.c
 +++ deps/nodesetLoader/backends/open62541/src/import.c
-@@ -270,6 +270,13 @@ handleVariableNode(const NL_VariableNode *node, UA_NodeId *id,
+@@ -209,6 +209,48 @@ getArrayDimensions(const char *s, UA_UInt32 **dims) {
+     return arrSize;
+ }
  
-     UA_NodeId typeDefId = getTypeDefId((const NL_Node*)node);
++/* A null DataType requests inheritance. Resolve it before adding a
++ * variable so the first value is checked against its effective type. */
++static UA_StatusCode
++effectiveDataType(UA_Server *server, const UA_NodeId *declared,
++                  const UA_NodeId *typeNode, UA_NodeId *result) {
++    if(!UA_NodeId_isNull(declared) || UA_NodeId_isNull(typeNode))
++        return UA_NodeId_copy(declared, result);
++    return UA_Server_readDataType(server, *typeNode, result);
++}
++
++/* Some NodeSets encode scalar Property values as XML Strings even when
++ * the declared type is Boolean or DateTime. Keep all other variants intact. */
++static UA_StatusCode
++convertStringValue(UA_Variant *value, const UA_NodeId *declared) {
++    if(!UA_Variant_hasScalarType(value, &UA_TYPES[UA_TYPES_STRING]))
++        return UA_STATUSCODE_GOOD;
++    const UA_String *text = (const UA_String*)value->data;
++    const UA_DataType *type;
++    UA_DateTime date;
++    UA_Boolean flag;
++    const void *scalar;
++    if(UA_NodeId_equal(declared, &UA_TYPES[UA_TYPES_DATETIME].typeId)) {
++        UA_StatusCode res = UA_DateTime_parse(&date, *text);
++        if(res != UA_STATUSCODE_GOOD)
++            return res;
++        scalar = &date;
++        type = &UA_TYPES[UA_TYPES_DATETIME];
++    } else if(UA_NodeId_equal(declared, &UA_TYPES[UA_TYPES_BOOLEAN].typeId)) {
++        const UA_String yes = UA_STRING_STATIC("true"), no = UA_STRING_STATIC("false");
++        const UA_String one = UA_STRING_STATIC("1"), zero = UA_STRING_STATIC("0");
++        flag = UA_String_equal(text, &yes) || UA_String_equal(text, &one);
++        if(!flag && !UA_String_equal(text, &no) && !UA_String_equal(text, &zero))
++            return UA_STATUSCODE_BADDECODINGERROR;
++        scalar = &flag;
++        type = &UA_TYPES[UA_TYPES_BOOLEAN];
++    } else {
++        return UA_STATUSCODE_GOOD;
++    }
++    UA_Variant_clear(value);
++    return UA_Variant_setScalarCopy(value, scalar, type);
++}
++
+ static UA_StatusCode
+ handleVariableNode(const NL_VariableNode *node, UA_NodeId *id,
+                    const UA_NodeId *parentId,
+@@ -221,7 +263,19 @@ handleVariableNode(const NL_VariableNode *node, UA_NodeId *id,
  
+     UA_VariableAttributes attr = UA_VariableAttributes_default;
+     attr.displayName = *lt;
+-    attr.dataType = node->datatype;
++    UA_NodeId typeDefId = getTypeDefId((const NL_Node*)node);
++
 +    // BaseVariableType is abstract and cannot type a Variable instance.
 +    // NodeSets exported by engineering tools use it for structure arrays;
 +    // BaseDataVariableType is its concrete subtype.
@@ -51,9 +291,142 @@ index 46b95b3..346b24d 100644
 +    if(UA_NodeId_equal(&typeDefId, &baseVariableType))
 +        typeDefId = UA_NS0ID(BASEDATAVARIABLETYPE);
 +
++    UA_StatusCode typeStatus =
++        effectiveDataType(server, &node->datatype, &typeDefId, &attr.dataType);
++    if(typeStatus != UA_STATUSCODE_GOOD)
++        return typeStatus;
+     attr.valueRank = atoi(node->valueRank);
+     UA_UInt32 *arrDims = NULL;
+     attr.arrayDimensionsSize =
+@@ -246,6 +300,15 @@ handleVariableNode(const NL_VariableNode *node, UA_NodeId *id,
+         opts.customTypes = UA_Server_getDataTypes(server);
+         opts.namespaceMapping = &context->nsMapping;
+         ret = UA_decodeXml(&node->value, &attr.value, &UA_TYPES[UA_TYPES_VARIANT], &opts);
++        if(ret == UA_STATUSCODE_GOOD) {
++            ret = convertStringValue(&attr.value, &attr.dataType);
++            if(ret != UA_STATUSCODE_GOOD) {
++                UA_NodeId_clear(&attr.dataType);
++                UA_Variant_clear(&attr.value);
++                UA_free(arrDims);
++                return ret;
++            }
++        }
+         if(ret != UA_STATUSCODE_GOOD) {
+             context->logger->log(context->logger->context, NODESETLOADER_LOGLEVEL_WARNING,
+                                  "Failed to parse the value of %s", buf);
+@@ -268,8 +331,6 @@ handleVariableNode(const NL_VariableNode *node, UA_NodeId *id,
+         attr.arrayDimensionsSize = 1;
+     }
+ 
+-    UA_NodeId typeDefId = getTypeDefId((const NL_Node*)node);
+-
      //value is copied by open62541
      ret = UA_Server_addNode_begin(server, UA_NODECLASS_VARIABLE, *id, *parentId,
                                    *parentReferenceId, *qn, typeDefId, &attr,
+@@ -278,6 +339,7 @@ handleVariableNode(const NL_VariableNode *node, UA_NodeId *id,
+     //cannot call addNode finish, otherwise the nodes for e.g. range will be instantiated twice
+     //UA_Server_addNode_finish(server, *id);
+ 
++    UA_NodeId_clear(&attr.dataType);
+     UA_Variant_clear(&attr.value);
+     if(attr.arrayDimensions && attr.arrayDimensions != &arrayDims)
+         UA_free(attr.arrayDimensions);
+@@ -329,7 +391,10 @@ handleVariableTypeNode(const NL_VariableTypeNode *node, UA_NodeId *id,
+                        UA_Server *server) {
+     UA_VariableTypeAttributes attr = UA_VariableTypeAttributes_default;
+     attr.displayName = *lt;
+-    attr.dataType = node->datatype;
++    UA_StatusCode typeStatus =
++        effectiveDataType(server, &node->datatype, parentId, &attr.dataType);
++    if(typeStatus != UA_STATUSCODE_GOOD)
++        return typeStatus;
+     attr.description = *description;
+     attr.valueRank = atoi(node->valueRank);
+     attr.isAbstract = isValTrue(node->isAbstract);
+@@ -340,11 +405,13 @@ handleVariableTypeNode(const NL_VariableTypeNode *node, UA_NodeId *id,
+         attr.arrayDimensions = &arrayDimensions[0];
+     }
+ 
+-   return UA_Server_addNode_begin(server, UA_NODECLASS_VARIABLETYPE,
++    UA_StatusCode result = UA_Server_addNode_begin(server, UA_NODECLASS_VARIABLETYPE,
+                                   *id, *parentId, *parentReferenceId, *qn,
+                                   UA_NODEID_NULL, &attr,
+                                   &UA_TYPES[UA_TYPES_VARIABLETYPEATTRIBUTES],
+                                   node->extension, NULL);
++    UA_NodeId_clear(&attr.dataType);
++    return result;
+ }
+ 
+ static UA_StatusCode
+@@ -363,9 +430,19 @@ handleDataTypeNode(AddNodeContext *ctx,
+     attr.displayName = *lt;
+     attr.description = *description;
+     attr.isAbstract = isValTrue(node->isAbstract);
+-    return UA_Server_addDataTypeNode(ctx->server, *id, *parentId,
++    UA_StatusCode res = UA_Server_addDataTypeNode(ctx->server, *id, *parentId,
+                                      *parentReferenceId, *qn,
+                                      attr, node->extension, NULL);
++    if(res != UA_STATUSCODE_GOOD)
++        return res;
++    res = storeNodeSetDefinition(ctx, node, parentId);
++    if(res != UA_STATUSCODE_GOOD) {
++        ctx->schemaFailed = true;
++        ctx->logger->log(ctx->logger->context, NODESETLOADER_LOGLEVEL_ERROR,
++                         "Cannot store structure definition for %N (%s)",
++                         node->id, UA_StatusCode_name(res));
++    }
++    return res;
+ }
+ 
+ static bool
+@@ -485,6 +562,8 @@ addNodes(NodesetLoader *loader, AddNodeContext *anc) {
+     // Add all nodes with their type definition and parent
+     NodesetLoader_forEachNode(loader, anc,
+                               (NodesetLoader_forEachNode_Func)addNodeImpl);
++    if(anc->schemaFailed)
++        return false;
+ 
+     // Add additional non-hierarchical references
+     NodesetLoader_forEachNode(loader, anc,
+diff --git deps/nodesetLoader/backends/open62541/src/internal.h deps/nodesetLoader/backends/open62541/src/internal.h
+index 190285c..b73553b 100644
+--- deps/nodesetLoader/backends/open62541/src/internal.h
++++ deps/nodesetLoader/backends/open62541/src/internal.h
+@@ -22,6 +22,7 @@ typedef struct {
+     UA_Server *server;
+     UA_NamespaceMapping nsMapping; // From the nodeset (local) to the server (remote)
+     NodesetLoader_Logger *logger;
++    bool schemaFailed;
+ 
+     // ReferenceTypes that can point to a parent.
+     // Inherited from HasChild.
+@@ -32,6 +33,10 @@ typedef struct {
+ UA_NodeId
+ getParentId(const AddNodeContext *ctx, const NL_Node *node, UA_NodeId *parentRefId);
+ 
++UA_StatusCode
++storeNodeSetDefinition(AddNodeContext *ctx, const NL_DataTypeNode *node,
++                       const UA_NodeId *parent);
++
+ void
+ addCustomDataType(AddNodeContext *ctx, const NL_DataTypeNode *node);
+ 
+diff --git deps/nodesetLoader/include/NodesetLoader/NodesetLoader.h deps/nodesetLoader/include/NodesetLoader/NodesetLoader.h
+index f8e0984..d9a424e 100644
+--- deps/nodesetLoader/include/NodesetLoader/NodesetLoader.h
++++ deps/nodesetLoader/include/NodesetLoader/NodesetLoader.h
+@@ -104,8 +104,11 @@ typedef struct NL_DataTypeDefinitionField {
+     char *name;
+     UA_NodeId dataType;
+     int valueRank;
++    char *arrayDimensions;
+     int value;
+     bool isOptional;
++    bool allowSubTypes;
++    UA_LocalizedText description; /* Strings belong to the parser's character arena. */
+ } NL_DataTypeDefinitionField;
+ 
+ typedef struct NL_DataTypeDefinition {
 diff --git deps/nodesetLoader/src/AliasList.c deps/nodesetLoader/src/AliasList.c
 index f187ad6..8aa9038 100644
 --- deps/nodesetLoader/src/AliasList.c
@@ -89,10 +462,18 @@ index bec6b15..3ebd712 100644
              free(dtNode->definition);
          }
 diff --git deps/nodesetLoader/src/Nodeset.c deps/nodesetLoader/src/Nodeset.c
-index f91e5f5..36b29aa 100644
+index f91e5f5..6976396 100644
 --- deps/nodesetLoader/src/Nodeset.c
 +++ deps/nodesetLoader/src/Nodeset.c
-@@ -72,8 +72,9 @@ parseNodeId(const Nodeset *nodeset, char *s) {
+@@ -58,6 +58,7 @@ const NodeAttribute dataTypeField_Name = {"Name", NULL};
+ const NodeAttribute dataTypeField_DataType = {"DataType", "i=24"};
+ const NodeAttribute dataTypeField_Value = {"Value", NULL};
+ const NodeAttribute dataTypeField_IsOptional = {"IsOptional", "false"};
++const NodeAttribute dataTypeField_AllowSubTypes = {"AllowSubTypes", "false"};
+ const NodeAttribute attrLocale = {"Locale", NULL};
+ const NodeAttribute attrHistorizing = {ATTRIBUTE_HISTORIZING, "false"};
+ const NodeAttribute attrContainsNoLoops = {ATTRIBUTE_CONTAINSNOLOOPS, "false"};
+@@ -72,8 +73,9 @@ parseNodeId(const Nodeset *nodeset, char *s) {
  static UA_QualifiedName
  parseQualifiedName(const Nodeset *nodeset, char *s) {
      UA_QualifiedName qn;
@@ -103,7 +484,7 @@ index f91e5f5..36b29aa 100644
      return qn;
  }
  
-@@ -82,7 +83,11 @@ alias2Id(const Nodeset *nodeset, char *name) {
+@@ -82,7 +84,11 @@ alias2Id(const Nodeset *nodeset, char *name) {
      const UA_NodeId *alias = AliasList_getNodeId(nodeset->aliasList, name);
      if(!alias)
          return parseNodeId(nodeset, name);
@@ -116,44 +497,176 @@ index f91e5f5..36b29aa 100644
  }
  
  Nodeset *
-@@ -135,6 +140,7 @@ Nodeset_findByNodeId(Nodeset *nodeset, const UA_NodeId *key) {
+@@ -135,9 +141,20 @@ Nodeset_findByNodeId(Nodeset *nodeset, const UA_NodeId *key) {
  }
  
  static UA_NodeId hasTypeDef = {0, UA_NODEIDTYPE_NUMERIC, {40}};
 +static UA_NodeId hasEncoding = {0, UA_NODEIDTYPE_NUMERIC, {38}};
  
  static bool
- nodeRefsReady(NL_Node *node) {
-@@ -194,6 +200,28 @@ bool Nodeset_sort(Nodeset *nodeset) {
+-nodeRefsReady(NL_Node *node) {
++nodeRefsReady(Nodeset *nodeset, NL_Node *node, bool checkFields) {
++    if(checkFields && node->nodeClass == NODECLASS_DATATYPE) {
++        NL_DataTypeDefinition *def = ((NL_DataTypeNode *)node)->definition;
++        if(def && !def->isEnum && !def->isOptionSet) {
++            for(size_t i = 0; i < def->fieldCnt; i++) {
++                NL_Node *member = Nodeset_findByNodeId(nodeset, &def->fields[i].dataType);
++                if(member && member != node && !member->isDone)
++                    return false;
++            }
++        }
++    }
+     for(NL_Reference *ref = node->refs; ref != NULL; ref = ref->next) {
+         if(!ref->targetPtr)
+             continue;
+@@ -159,6 +176,7 @@ static bool
+ Nodeset_sortNodeClass(Nodeset *nodeset, NL_NodeClass nodeClass) {
+     NodeContainer *nc = &nodeset->nodes[nodeClass];
+     size_t oldSize;
++    bool checkFields = true;
+ 
+     // Check all nodes if they can be inserted now.
+     // Retry until all nodes have been added or a fixpoint was reached.
+@@ -166,7 +184,7 @@ Nodeset_sortNodeClass(Nodeset *nodeset, NL_NodeClass nodeClass) {
+     oldSize = nc->size;
+     for(size_t i = 0; i < nc->size; i++) {
+         NL_Node *node = nc->nodes[i];
+-        if(!nodeRefsReady(node))
++        if(!nodeRefsReady(nodeset, node, checkFields))
+             continue;
+         NodeContainer_add(&nodeset->sortedNodes, node);
+         NodeContainer_remove(nc, i);
+@@ -177,6 +195,12 @@ Nodeset_sortNodeClass(Nodeset *nodeset, NL_NodeClass nodeClass) {
+     if(oldSize != nc->size)
+         goto retry;
+ 
++    /* Recursive member types cannot be topologically ordered. Retain the
++     * original reference-based order for that remaining group. */
++    if(checkFields && nc->size && nodeClass == NODECLASS_DATATYPE) {
++        checkFields = false;
++        goto retry;
++    }
+     return (nc->size == 0);
+ }
+ 
+@@ -194,6 +218,43 @@ bool Nodeset_sort(Nodeset *nodeset) {
          }
      }
  
-+    // A NodeSet may declare HasEncoding only as an inverse reference on the
-+    // encoding object. Mirror it as a forward reference on the DataType node,
-+    // where the DataType import looks up its encoding ids.
++    /* Resolve one-sided references before sorting and choosing parents.
++     * Do not synthesize an extra edge when both directions are present. */
 +    for(size_t i = 0; i < nodeset->allNodes.size; i++) {
 +        NL_Node *node = nodeset->allNodes.nodes[i];
-+        for(NL_Reference *ref = node->refs; ref != NULL; ref = ref->next) {
-+            if(ref->isForward || !ref->targetPtr ||
-+               ref->targetPtr->nodeClass != NODECLASS_DATATYPE ||
-+               !UA_NodeId_equal(&hasEncoding, &ref->refType))
++        for(NL_Reference *ref = node->refs; ref; ref = ref->next) {
++            if(!ref->targetPtr || ref->refType.namespaceIndex != 0 ||
++               ref->refType.identifierType != UA_NODEIDTYPE_NUMERIC)
 +                continue;
-+            NL_Reference *mirror = (NL_Reference *)calloc(1, sizeof(NL_Reference));
-+            if(!mirror)
++            UA_UInt32 kind = ref->refType.identifier.numeric;
++            bool hierarchy = kind == UA_NS0ID_HASSUBTYPE ||
++                kind == UA_NS0ID_HASCOMPONENT || kind == UA_NS0ID_HASPROPERTY ||
++                kind == UA_NS0ID_ORGANIZES;
++            if(!(hierarchy && ref->isForward) &&
++               !(!ref->isForward && UA_NodeId_equal(&ref->refType, &hasEncoding)))
 +                continue;
-+            mirror->isForward = true;
-+            mirror->refType = hasEncoding;
-+            UA_NodeId_copy(&node->id, &mirror->target);
-+            mirror->targetPtr = node;
-+            mirror->next = ref->targetPtr->refs;
-+            ref->targetPtr->refs = mirror;
++            NL_Reference *back = ref->targetPtr->refs;
++            while(back && !(back->isForward != ref->isForward &&
++                            UA_NodeId_equal(&back->refType, &ref->refType) &&
++                            UA_NodeId_equal(&back->target, &node->id)))
++                back = back->next;
++            if(back)
++                continue;
++            back = (NL_Reference *)calloc(1, sizeof(NL_Reference));
++            if(!back)
++                return false;
++            if(UA_NodeId_copy(&node->id, &back->target) != UA_STATUSCODE_GOOD) {
++                free(back);
++                return false;
++            }
++            back->isForward = !ref->isForward;
++            back->refType = ref->refType;
++            back->targetPtr = node;
++            back->next = ref->targetPtr->refs;
++            ref->targetPtr->refs = back;
 +        }
 +    }
 +
      // Add ReferenceTypes
      bool done = Nodeset_sortNodeClass(nodeset, NODECLASS_REFERENCETYPE);
      if(!done) {
-@@ -518,11 +546,11 @@ bool
+@@ -413,21 +474,27 @@ DataTypeNode_addDefinitionField(NL_DataTypeDefinition *def) {
+     return &def->fields[def->fieldCnt - 1];
+ }
+ 
++static bool
++getBooleanAttribute(Nodeset *nodeset, const NodeAttribute *attr,
++                    const char **attributes, size_t count) {
++    const char *value = getAttributeValue(nodeset, attr, attributes, count);
++    return !strcmp(value, "true") || !strcmp(value, "1");
++}
++
+ void Nodeset_addDataTypeDefinition(Nodeset *nodeset, NL_Node *node,
+                                    size_t attributeSize, const char **attributes) {
+     NL_DataTypeNode *dataTypeNode = (NL_DataTypeNode *)node;
+     dataTypeNode->definition = (NL_DataTypeDefinition *)
+         calloc(1, sizeof(NL_DataTypeDefinition));
+     dataTypeNode->definition->isUnion =
+-        !strcmp("true", getAttributeValue(nodeset, &dataTypeDefinition_IsUnion,
+-                                          attributes, attributeSize));
++        getBooleanAttribute(nodeset, &dataTypeDefinition_IsUnion, attributes, attributeSize);
+     dataTypeNode->definition->isOptionSet =
+-        !strcmp("true", getAttributeValue(nodeset, &dataTypeDefinition_IsOptionSet,
+-                                          attributes, attributeSize));
++        getBooleanAttribute(nodeset, &dataTypeDefinition_IsOptionSet, attributes, attributeSize);
+ }
+ 
+-void Nodeset_addDataTypeField(Nodeset *nodeset, NL_Node *node,
+-                              size_t attributeSize, const char **attributes) {
++NL_DataTypeDefinitionField *
++Nodeset_addDataTypeField(Nodeset *nodeset, NL_Node *node,
++                         size_t attributeSize, const char **attributes) {
+     NL_DataTypeNode *dataTypeNode = (NL_DataTypeNode *)node;
+ 
+     NL_DataTypeDefinitionField *newField =
+@@ -449,10 +516,14 @@ void Nodeset_addDataTypeField(Nodeset *nodeset, NL_Node *node,
+                                        attributes, attributeSize));
+         newField->valueRank = atoi(getAttributeValue(
+             nodeset, &attrValueRank, attributes, attributeSize));
+-        char *isOptional = getAttributeValue(nodeset, &dataTypeField_IsOptional,
+-                                             attributes, attributeSize);
+-        newField->isOptional = !strcmp("true", isOptional);
++        newField->arrayDimensions = getAttributeValue(
++            nodeset, &attrArrayDimensions, attributes, attributeSize);
++        newField->isOptional =
++            getBooleanAttribute(nodeset, &dataTypeField_IsOptional, attributes, attributeSize);
++        newField->allowSubTypes =
++            getBooleanAttribute(nodeset, &dataTypeField_AllowSubTypes, attributes, attributeSize);
+     }
++    return newField;
+ }
+ 
+ Alias *
+@@ -488,17 +559,12 @@ Nodeset_DisplayNameFinish(const Nodeset *nodeset, NL_Node *node, char *text) {
+ }
+ 
+ void
+-Nodeset_setDescription(Nodeset *nodeset, NL_Node *node,
+-                       size_t attributeSize, const char **attributes) {
+-    node->description.locale =
++Nodeset_setDescriptionLocale(Nodeset *nodeset, UA_LocalizedText *description,
++                             size_t attributeSize, const char **attributes) {
++    description->locale =
+         UA_STRING(getAttributeValue(nodeset, &attrLocale, attributes, attributeSize));
+ }
+ 
+-void
+-Nodeset_DescriptionFinish(const Nodeset *nodeset, NL_Node *node, char *text) {
+-    node->description.text = UA_STRING(text);
+-}
+-
+ void
+ Nodeset_setInverseName(Nodeset *nodeset, NL_Node *node,
+                        size_t attributeSize, const char **attributes) {
+@@ -518,11 +584,11 @@ bool
  Nodeset_forEachNode(Nodeset *nodeset, void *context,
                      NodesetLoader_forEachNode_Func fn) {
      NodeContainer *c = &nodeset->sortedNodes;
@@ -169,3 +682,257 @@ index f91e5f5..36b29aa 100644
 -    return true;
 +    return allGood;
  }
+diff --git deps/nodesetLoader/src/Nodeset.h deps/nodesetLoader/src/Nodeset.h
+index 82c9e6d..ba575ad 100644
+--- deps/nodesetLoader/src/Nodeset.h
++++ deps/nodesetLoader/src/Nodeset.h
+@@ -50,14 +50,13 @@ void Nodeset_newNamespaceFinish(Nodeset *nodeset, void *userContext,
+                                 char *namespaceUri);
+ void Nodeset_addDataTypeDefinition(Nodeset *nodeset, NL_Node *node,
+                                    size_t attributeSize, const char **attributes);
+-void Nodeset_addDataTypeField(Nodeset *nodeset, NL_Node *node,
+-                              size_t attributeSize, const char **attributes);
++NL_DataTypeDefinitionField *Nodeset_addDataTypeField(Nodeset *nodeset, NL_Node *node,
++                                                    size_t attributeSize, const char **attributes);
+ void Nodeset_setDisplayName(Nodeset *nodeset, NL_Node *node,
+                             size_t attributeSize, const char **attributes);
+ void Nodeset_DisplayNameFinish(const Nodeset *nodeset, NL_Node *node, char *text);
+-void Nodeset_setDescription(Nodeset *nodeset, NL_Node *node, size_t attributeSize,
+-                            const char **attributes);
+-void Nodeset_DescriptionFinish(const Nodeset *nodeset, NL_Node *node, char *text);
++void Nodeset_setDescriptionLocale(Nodeset *nodeset, UA_LocalizedText *description,
++                                 size_t attributeSize, const char **attributes);
+ void Nodeset_setInverseName(Nodeset *nodeset, NL_Node *node, size_t attributeSize,
+                             const char **attributes);
+ void Nodeset_InverseNameFinish(const Nodeset *nodeset, NL_Node *node, char *text);
+diff --git deps/nodesetLoader/src/NodesetLoader.c deps/nodesetLoader/src/NodesetLoader.c
+index 0bfccfd..922ed57 100644
+--- deps/nodesetLoader/src/NodesetLoader.c
++++ deps/nodesetLoader/src/NodesetLoader.c
+@@ -68,6 +68,7 @@ typedef struct {
+     size_t value_depth;
+     NL_NodeClass nodeClass;
+     NL_Node *node;
++    NL_DataTypeDefinitionField *field;
+     struct Alias *alias;
+     char *onCharacters;
+     size_t onCharLength;
+@@ -173,8 +174,8 @@ OnStartElementNs(void *ctx, const char *localname,
+             pctx->state = PARSER_STATE_REFERENCES;
+         } else if (!strcmp(localname, DESCRIPTION)) {
+             pctx->state = PARSER_STATE_DESCRIPTION;
+-            Nodeset_setDescription(pctx->nodeset, pctx->node,
+-                                   (size_t)nb_attributes, attributes);
++            Nodeset_setDescriptionLocale(pctx->nodeset, &pctx->node->description,
++                                         (size_t)nb_attributes, attributes);
+         } else if (!strcmp(localname, VALUE)) {
+             pctx->state = PARSER_STATE_VALUE;
+             pctx->value_depth++;
+@@ -199,8 +200,8 @@ OnStartElementNs(void *ctx, const char *localname,
+ 
+     case PARSER_STATE_DATATYPE_DEFINITION:
+         if (!strcmp(localname, "Field")) {
+-            Nodeset_addDataTypeField(pctx->nodeset, pctx->node,
+-                                     (size_t)nb_attributes, attributes);
++            pctx->field = Nodeset_addDataTypeField(pctx->nodeset, pctx->node,
++                                                   (size_t)nb_attributes, attributes);
+             pctx->state = PARSER_STATE_DATATYPE_DEFINITION_FIELD;
+         } else {
+             pctx->unknown_depth++;
+@@ -208,6 +209,15 @@ OnStartElementNs(void *ctx, const char *localname,
+         }
+         break;
+ 
++    case PARSER_STATE_DATATYPE_DEFINITION_FIELD:
++        if(strcmp(localname, DESCRIPTION) != 0) {
++            pctx->unknown_depth++;
++            return;
++        }
++        Nodeset_setDescriptionLocale(pctx->nodeset, &pctx->field->description,
++                                     (size_t)nb_attributes, attributes);
++        pctx->state = PARSER_STATE_DESCRIPTION;
++        break;
+     case PARSER_STATE_VALUE:
+         if(!strcmp(localname, VALUE))
+             pctx->value_depth++; /* Nested <Value> elements */
+@@ -320,8 +330,13 @@ OnEndElementNs(void *ctx, const char *localname,
+         pctx->state = PARSER_STATE_NODE;
+         break;
+     case PARSER_STATE_DESCRIPTION:
+-        Nodeset_DescriptionFinish(pctx->nodeset, pctx->node, pctx->onCharacters);
+-        pctx->state = PARSER_STATE_NODE;
++        if(pctx->field) {
++            pctx->field->description.text = UA_STRING(pctx->onCharacters);
++            pctx->state = PARSER_STATE_DATATYPE_DEFINITION_FIELD;
++        } else {
++            pctx->node->description.text = UA_STRING(pctx->onCharacters);
++            pctx->state = PARSER_STATE_NODE;
++        }
+         break;
+     case PARSER_STATE_INVERSENAME:
+         Nodeset_InverseNameFinish(pctx->nodeset, pctx->node, pctx->onCharacters);
+@@ -331,6 +346,7 @@ OnEndElementNs(void *ctx, const char *localname,
+         pctx->state = PARSER_STATE_NODE;
+         break;
+     case PARSER_STATE_DATATYPE_DEFINITION_FIELD:
++        pctx->field = NULL;
+         pctx->state = PARSER_STATE_DATATYPE_DEFINITION;
+         break;
+     }
+diff --git include/open62541/plugin/nodestore.h include/open62541/plugin/nodestore.h
+index a57be5bd7..d194cb691 100644
+--- include/open62541/plugin/nodestore.h
++++ include/open62541/plugin/nodestore.h
+@@ -405,6 +405,9 @@
+ typedef struct {
+     UA_NodeHead head;
+     UA_Boolean isAbstract;
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++    UA_StructureDefinition *definition; /* Owned source schema, when supplied */
++#endif
+ } UA_DataTypeNode;
+ 
+ /**
+diff --git include/open62541/server.h include/open62541/server.h
+index e2e57bada..18df16028 100644
+--- include/open62541/server.h
++++ include/open62541/server.h
+@@ -460,6 +460,14 @@
+ UA_Server_writeDataValue(UA_Server *server, const UA_NodeId nodeId,
+                          const UA_DataValue value);
+ 
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++/* Attach an imported structure schema to its DataType node for attribute reads.
++ * The server takes a copy. The binary encoding uses the registered runtime type. */
++UA_EXPORT UA_THREADSAFE UA_StatusCode
++UA_Server_setStructureDefinition(UA_Server *server, UA_NodeId nodeId,
++                                 const UA_StructureDefinition *definition);
++#endif
++
+ UA_EXPORT UA_THREADSAFE UA_StatusCode
+ UA_Server_writeDataType(UA_Server *server, const UA_NodeId nodeId,
+                         const UA_NodeId dataType);
+diff --git src/server/ua_nodes.c src/server/ua_nodes.c
+index 72e327a6a..1e3494bc1 100644
+--- src/server/ua_nodes.c
++++ src/server/ua_nodes.c
+@@ -435,6 +435,12 @@
+         break;
+     }
+     case UA_NODECLASS_DATATYPE:
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++        if(node->dataTypeNode.definition) {
++            UA_StructureDefinition_delete(node->dataTypeNode.definition);
++            node->dataTypeNode.definition = NULL;
++        }
++#endif
+         break;
+     case UA_NODECLASS_VIEW:
+         break;
+@@ -513,6 +519,14 @@
+ static UA_StatusCode
+ UA_DataTypeNode_copy(const UA_DataTypeNode *src, UA_DataTypeNode *dst) {
+     dst->isAbstract = src->isAbstract;
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++    if(src->definition) {
++        dst->definition = UA_StructureDefinition_new();
++        if(!dst->definition)
++            return UA_STATUSCODE_BADOUTOFMEMORY;
++        return UA_StructureDefinition_copy(src->definition, dst->definition);
++    }
++#endif
+     return UA_STATUSCODE_GOOD;
+ }
+ 
+diff --git src/server/ua_server_utils.c src/server/ua_server_utils.c
+index 7f1a200a8..65c3581ee 100644
+--- src/server/ua_server_utils.c
++++ src/server/ua_server_utils.c
+@@ -16,6 +16,40 @@
+ /* Custom DataType Handling */
+ /****************************/
+ 
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++static UA_StatusCode
++storeStructureDefinition(UA_Server *server, UA_Session *session,
++                         UA_Node *node, void *data) {
++    if(node->head.nodeClass != UA_NODECLASS_DATATYPE)
++        return UA_STATUSCODE_BADNODECLASSINVALID;
++    if(node->dataTypeNode.definition)
++        return UA_STATUSCODE_BADALREADYEXISTS;
++    UA_StructureDefinition *copy = UA_StructureDefinition_new();
++    if(!copy)
++        return UA_STATUSCODE_BADOUTOFMEMORY;
++    UA_StatusCode res = UA_StructureDefinition_copy((const UA_StructureDefinition*)data, copy);
++    if(res == UA_STATUSCODE_GOOD)
++        node->dataTypeNode.definition = copy;
++    else
++        UA_StructureDefinition_delete(copy);
++    return res;
++}
++
++UA_StatusCode
++UA_Server_setStructureDefinition(UA_Server *server, UA_NodeId nodeId,
++                                 const UA_StructureDefinition *definition) {
++    if(!definition)
++        return UA_STATUSCODE_BADINVALIDARGUMENT;
++    lockServer(server);
++    UA_StatusCode res = editNode(server, &server->adminSession, &nodeId,
++                                 UA_NODEATTRIBUTESMASK_DATATYPEDEFINITION,
++                                 UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
++                                 storeStructureDefinition, (void*)(uintptr_t)definition);
++    unlockServer(server);
++    return res;
++}
++#endif
++
+ const UA_DataTypeArray *
+ serverCustomTypes(UA_Server *server) {
+     if(server->customTypes_internalSize == 0)
+diff --git src/server/ua_services_attribute.c src/server/ua_services_attribute.c
+index 2a1fa41ed..b5397c15b 100644
+--- src/server/ua_services_attribute.c
++++ src/server/ua_services_attribute.c
+@@ -552,6 +552,13 @@
+     case UA_ATTRIBUTEID_DATATYPEDEFINITION: {
+         CHECK_NODECLASS(UA_NODECLASS_DATATYPE);
+ #ifdef UA_ENABLE_TYPEDESCRIPTION
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++        if(node->dataTypeNode.definition) {
++            retval = UA_Variant_setScalarCopy(&v->value, node->dataTypeNode.definition,
++                                              &UA_TYPES[UA_TYPES_STRUCTUREDEFINITION]);
++            break;
++        }
++#endif
+         /* Find the DataType */
+         const UA_DataType *type =
+             UA_findDataTypeWithCustom(&node->head.nodeId, serverCustomTypes(server));
+diff --git src/server/ua_services_nodemanagement.c src/server/ua_services_nodemanagement.c
+index a966f452d..fea79882d 100644
+--- src/server/ua_services_nodemanagement.c
++++ src/server/ua_services_nodemanagement.c
+@@ -211,6 +211,24 @@
+     UA_StatusCode res = UA_STATUSCODE_GOOD;
+     const UA_DataType *type = UA_Server_findDataType(server, &node->dataType);
+     if(!type) {
++#ifdef UA_TYPES_STRUCTUREDEFINITION
++        /* A concrete imported schema may have no native encoding layout.
++         * Do not generate its default value from a different type. */
++        const UA_Node *dtNode = UA_NODESTORE_GET(server, &node->dataType);
++        if(dtNode) {
++            UA_Boolean schemaOnly = dtNode->head.nodeClass == UA_NODECLASS_DATATYPE &&
++                dtNode->dataTypeNode.definition && !dtNode->dataTypeNode.isAbstract;
++            UA_NODESTORE_RELEASE(server, dtNode);
++            if(schemaOnly) {
++                UA_DataValue unavailable;
++                UA_DataValue_init(&unavailable);
++                unavailable.hasStatus = true;
++                unavailable.status = UA_STATUSCODE_BADNOTSUPPORTED;
++                return writeAttribute(server, &server->adminSession, &node->head.nodeId,
++                                      UA_ATTRIBUTEID_VALUE, &unavailable, &UA_TYPES[UA_TYPES_DATAVALUE]);
++            }
++        }
++#endif
+         /* No description for the DataType found. It is possible that an
+          * abstract DataType is used, e.g. UInteger. Browse to see if there is a
+          * non-abstract subtype that can be used for the default value.

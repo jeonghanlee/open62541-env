@@ -36,9 +36,17 @@ echo "INSTALL_LOCATION=where...." > configure/CONFIG_SITE.local
 
 Additional cmake options reach every conf target (`conf`, `conf.rocky8`, `conf.rocky10` and `conf.static`) through `CMAKE_EXTRA_OPTIONS`. On this branch its default is `-DUA_ENABLE_NODESETLOADER=ON -DUA_NAMESPACE_ZERO=FULL -DUA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS=ON`. A value given on the command line replaces the whole default, for example `make conf CMAKE_EXTRA_OPTIONS="-DUA_ENABLE_NODESETLOADER=ON -DUA_NAMESPACE_ZERO=FULL -DUA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS=ON -DUA_ENABLE_AMALGAMATION=OFF"`, so repeat the options of the default that you keep. cmake keeps the options in `open62541-src/build/CMakeCache.txt`, so a value given once stays in effect for later `make conf` runs; give a new value to change it, or run `make distclean` and `make init` to start without it. cmake does not reject an option name it does not know: it stores the value as given, so check the name in `CMakeCache.txt`.
 
-The branch `1.5` builds open62541 1.5.10 for [`opcua-server-sim`](https://github.com/jeonghanlee/opcua-server-sim), an OPC UA server that imitates a Siemens S7-1500 controller. The patch `patch/1.5.10.p0.patch` is required on this branch: a library built without it does not run the server. The same patch removes the `SONAME` of `libopen62541.so`, so the installation holds the single file `libopen62541.so` and no versioned file. The name `1.5` belongs to the branch only. No tag with this name exists or is created, because a tag of the same name would make the name ambiguous for git.
+The branch `1.5` builds open62541 1.5.10 for [`opcua-server-sim`](https://github.com/jeonghanlee/opcua-server-sim), an OPC UA server that imitates a Siemens S7-1500 controller. The name `1.5` belongs to the branch only. No tag with this name exists or is created, because a tag of the same name would make the name ambiguous for git.
 
-This enviornment only build shared library version only.
+`make init` checks out `v1.5.10` and its pinned submodules, including the NodeSet loader. Run `make patch.apply` before configuring the library. The required patch, [1.5.10.p0.patch](patch/1.5.10.p0.patch), resolves one-sided hierarchy references and inherited variable types in the Thin and CPU NodeSet exports. It also loads structure member types before the structures that use them where dependencies allow, and decodes scalar XML String values declared as Boolean or DateTime.
+
+Clients can read a structure's field definitions and fixed array dimensions through the OPC UA `DataTypeDefinition` attribute. The CPU model's `Device` structure has 1,024 Boolean fields, more than the native codec's 255-member limit. Its aggregate Value reads as `Good null`. To read a signal value, use the NodeId of the individual Boolean variable.
+
+The shared build installs a single `libopen62541.so` without a `SONAME`. After installing the library, run the following command in the `opcua-server-sim` checkout. Set `OPEN62541_PATH` to the same absolute prefix used for `INSTALL_LOCATION` (shown here with its default). The forced rebuild also relinks an existing simulator binary.
+
+```bash
+make -B OPEN62541_PATH=/usr/local build
+```
 
 * Build
 
